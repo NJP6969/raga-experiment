@@ -2,8 +2,12 @@
 
 Usage:
     python analyze.py DATA_DIR [--out results] [--keep-duplicate-ids]
+                      [--exclude-ids ID,ID] [--start-date YYYY-MM-DD] [--end-date YYYY-MM-DD]
 
 DATA_DIR is the downloaded DataPipe / Google Drive folder (searched recursively for *.csv).
+--exclude-ids drops research-team participants (reported in the summary as a deviation);
+--start-date / --end-date keep only sessions whose consent time falls in that window (IST).
+With none of these options the script applies exactly the rules registered on OSF.
 
 Steps (in this order, all reported in results/summary.txt):
  1. File selection, per session_id: the final <ID>_<session>_trials.csv if present, otherwise the
@@ -14,17 +18,19 @@ Steps (in this order, all reported in results/summary.txt):
     b. music blocks where audio failed (audio_ok false) are dropped;
     c. if one participant ID has several sessions (e.g. "Start over"), keep the session with the
        most completed recall lists (earliest if tied), unless --keep-duplicate-ids;
-    d. participants whose overall recall is below 0.20 (near chance for 8 of 9 digits ~ 0.11),
-       treated as not doing the task. Baseline ratings (block 0) are kept out of all models.
+    d. participants whose overall recall is below 0.20 (chance for placing a digit in the right
+       position is about 0.11), treated as not doing the task. Baseline ratings (block 0) are kept
+       out of all models.
  3. Outcome: each digit scored 1 if recalled in its correct serial position (9 per list, all of
     1-9; 8 lists per block), recomputed from stimulus and response.
  4. Models: logistic GEE at the digit level, clustered by participant (exchangeable working
     correlation, robust SEs), effect-coded predictors, block position as a centred covariate.
-      H1  quiet vs music:            correct ~ music + pos_c                       (all blocks)
-      H2  style x tempo:             correct ~ style_c * tempo_c + pos_c           (music blocks)
-      H3  two accounts:              correct ~ style_c * famC_z + tempo_c + pos_c  (music blocks)
-          segmentation account -> style_c > 0 with no style_c:famC_z interaction;
-          cultural account     -> style_c:famC_z > 0.
+      H1  music vs quiet:            correct ~ music + pos_c                       (all blocks)
+      H2  tempo, H3 style:           correct ~ style_c * tempo_c + pos_c           (music blocks)
+          H2 = tempo_c coefficient, H3 = style_c coefficient
+      H4  cultural vs acoustic:      correct ~ style_c * famC_z + tempo_c + pos_c  (music blocks)
+          cultural account  -> style_c:famC_z > 0 (the Indian advantage grows with familiarity);
+          acoustic account  -> a style effect without that interaction.
     Robustness: linear mixed model on block-level proportions, random intercept per participant.
     Sensitivity: H2 refitted without blocks where the tab was hidden or that followed a resume.
     Manipulation check: "how Indian" rating ~ style_c + tempo_c + pos_c (linear mixed model).
@@ -98,6 +104,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("data_dir"); ap.add_argument("--out", default="results")
     ap.add_argument("--keep-duplicate-ids", action="store_true")
+    ap.add_argument("--exclude-ids", default="", help="comma-separated participant IDs to drop (research team)")
+    ap.add_argument("--start-date", help="keep sessions whose consent time (IST) is on or after this date")
+    ap.add_argument("--end-date", help="keep sessions whose consent time (IST) is on or before this date")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     lines = []
@@ -113,6 +122,21 @@ def main():
     n0 = raw["session_id"].nunique()
     d = raw[raw["test_run"].astype(str).isin(["0", "0.0", "False", "false"])].copy()
     log(f"Excluded test runs: {n0 - d['session_id'].nunique()} sessions")
+    team = {s.strip() for s in a.exclude_ids.split(",") if s.strip()}
+    if team:
+        hit = d.loc[d["participant"].isin(team), "session_id"].nunique()
+        d = d[~d["participant"].isin(team)].copy()
+        log(f"Excluded research-team participants (deviation from the registration): {hit} sessions ({', '.join(sorted(team))})")
+    if (a.start_date or a.end_date) and "consent_time" in d:
+        ist = pd.to_datetime(d["consent_time"], utc=True, errors="coerce").dt.tz_convert("Asia/Kolkata").dt.date
+        keep = pd.Series(True, index=d.index)
+        if a.start_date:
+            keep &= ist >= pd.Timestamp(a.start_date).date()
+        if a.end_date:
+            keep &= ist <= pd.Timestamp(a.end_date).date()
+        out_win = d.loc[~keep, "session_id"].nunique()
+        d = d[keep].copy()
+        log(f"Excluded sessions outside {a.start_date or '...'} to {a.end_date or '...'} (IST): {out_win}")
     rec = d[d["task"] == "recall"].copy()
     sset = rec["stimulus_set"].astype(str) if "stimulus_set" in rec else pd.Series("", index=rec.index)
     old = (rec["list_length"].astype(float) != LIST_LEN) | (sset != STIMULUS_SET)
@@ -165,12 +189,12 @@ def main():
     music = dig[dig["music"] == 1]
     res = {}
     res["H1"] = gee("correct ~ music + pos_c", dig, log, "H1: music vs quiet (all blocks)")
-    res["H2"] = gee("correct ~ style_c * tempo_c + pos_c", music, log, "H2: style x tempo (music blocks)")
-    res["H3"] = gee("correct ~ style_c * famC_z + tempo_c + pos_c", music, log, "H3: style x Carnatic familiarity (music blocks)")
+    res["H2_H3"] = gee("correct ~ style_c * tempo_c + pos_c", music, log, "H2 (tempo_c) and H3 (style_c): style x tempo (music blocks)")
+    res["H4"] = gee("correct ~ style_c * famC_z + tempo_c + pos_c", music, log, "H4: style x Carnatic familiarity (music blocks)")
     if music["device"].nunique() > 1:
-        res["H2_device"] = gee("correct ~ style_c * tempo_c + pos_c + C(device)", music, log, "Exploratory: H2 adjusted for device (phone vs computer)")
+        res["device"] = gee("correct ~ style_c * tempo_c + pos_c + C(device)", music, log, "Exploratory: H2/H3 adjusted for device (phone vs computer)")
     clean = music[(music["tab_hidden"].fillna(0) == 0) & (music["resumes"].fillna(0) == 0)]
-    res["H2_sens"] = gee("correct ~ style_c * tempo_c + pos_c", clean, log, "Sensitivity: H2 without hidden-tab or resumed blocks")
+    res["H2_H3_sens"] = gee("correct ~ style_c * tempo_c + pos_c", clean, log, "Sensitivity: H2/H3 without hidden-tab or resumed blocks")
 
     blk = music.groupby(["session_id", "block_position", "style_c", "tempo_c"], as_index=False)["correct"].mean()
     blk["pos_c"] = blk["block_position"] - 3
